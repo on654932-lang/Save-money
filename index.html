@@ -151,6 +151,12 @@
       border-color: rgba(16, 185, 129, 0.45);
       color: #34d399;
     }
+    .hdr-btn.voice-active {
+      background: #dc2626;
+      border-color: #f87171;
+      color: #fff;
+      box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.2), 0 0 14px rgba(239, 68, 68, 0.55);
+    }
     .hdr-btn.blue {
       background: rgba(56, 189, 248, 0.16);
       border-color: rgba(56, 189, 248, 0.4);
@@ -1609,7 +1615,8 @@
         detailTxId: null,
         lastAddedIds: [],
         toastTimer: null,
-        recognition: null
+        recognition: null,
+        nativeVoiceListening: false
       };
 
       function loadState() {
@@ -2314,19 +2321,50 @@
       // =========================================================================
       // 8. GIỌNG NÓI ONLINE + FALLBACK OFFLINE IPHONE
       // =========================================================================
+      function setVoiceActive(active) {
+        var button = document.getElementById('btn-voice-mic');
+        if (button) button.classList.toggle('voice-active', !!active);
+      }
+
+      window.__onNativeVoiceResult = function (text, isFinal) {
+        document.getElementById('smart-text').value = text || '';
+        runLiveSmartParse();
+      };
+
+      window.__onNativeVoiceState = function (isListening, message) {
+        ui.nativeVoiceListening = !!isListening;
+        setVoiceActive(ui.nativeVoiceListening);
+        var status = document.getElementById('voice-status');
+        if (status && message) status.textContent = message;
+      };
+
       function startVoiceInput() {
         var status = document.getElementById('voice-status');
         var input = document.getElementById('smart-text');
+        var nativeVoice = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeVoice;
+
+        if (nativeVoice) {
+          nativeVoice.postMessage({ action: ui.nativeVoiceListening ? 'stop' : 'start' });
+          return;
+        }
+
         var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 
         if (!navigator.onLine || !SR) {
+          setVoiceActive(false);
           status.textContent = 'Chế độ Offline: Bấm nút Micro trên bàn phím iPhone để đọc chính tả!';
           input.focus();
           return;
         }
 
         try {
-          if (ui.recognition) ui.recognition.abort();
+          if (ui.recognition) {
+            ui.recognition.stop();
+            ui.recognition = null;
+            setVoiceActive(false);
+            status.textContent = 'Đã dừng nghe.';
+            return;
+          }
           var rec = new SR();
           rec.lang = 'vi-VN';
           rec.interimResults = true;
@@ -2338,13 +2376,22 @@
             runLiveSmartParse();
           };
           rec.onerror = function () {
+            ui.recognition = null;
+            setVoiceActive(false);
             status.textContent = 'Không dùng được Micro web. Hãy bấm nút Micro trên bàn phím iPhone!';
             input.focus();
           };
           rec.onend = function () { status.textContent = 'Đã nhận xong giọng nói.'; };
           ui.recognition = rec;
+          rec.addEventListener('end', function () {
+            ui.recognition = null;
+            setVoiceActive(false);
+          });
+          setVoiceActive(true);
           rec.start();
         } catch (e) {
+          ui.recognition = null;
+          setVoiceActive(false);
           status.textContent = 'Hãy bấm nút Micro trên bàn phím iPhone để đọc chính tả Offline!';
           input.focus();
         }

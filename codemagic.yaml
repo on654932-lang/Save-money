@@ -106,12 +106,17 @@ workflows:
           cat << 'EOF' > SaveMoneyApp/AppDelegate.swift
           import UIKit
           import WebKit
+          import Speech
+          import AVFoundation
 
           @main
           class AppDelegate: UIResponder, UIApplicationDelegate {
               var window: UIWindow?
 
-              func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+              func application(
+                  _ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+              ) -> Bool {
                   let window = UIWindow(frame: UIScreen.main.bounds)
                   let vc = WebViewController()
                   if let url = launchOptions?[.url] as? URL,
@@ -124,7 +129,11 @@ workflows:
                   return true
               }
 
-              func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey : Any] = [:]) -> Bool {
+              func application(
+                  _ app: UIApplication,
+                  open url: URL,
+                  options: [UIApplication.OpenURLOptionsKey : Any] = [:]
+              ) -> Bool {
                   if let vc = window?.rootViewController as? WebViewController {
                       vc.handleShortcutURL(url)
                   }
@@ -132,9 +141,14 @@ workflows:
               }
           }
 
-          class WebViewController: UIViewController, WKUIDelegate, WKNavigationDelegate {
+          class WebViewController: UIViewController, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
               var webView: WKWebView?
               var pendingQuery: String?
+              private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "vi-VN"))
+              private let audioEngine = AVAudioEngine()
+              private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+              private var recognitionTask: SFSpeechRecognitionTask?
+              private var isListening = false
 
               override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -145,6 +159,7 @@ workflows:
                   let config = WKWebViewConfiguration()
                   config.allowsInlineMediaPlayback = true
                   config.mediaTypesRequiringUserActionForPlayback = []
+                  config.userContentController.add(self, name: "nativeVoice")
 
                   let wv = WKWebView(frame: .zero, configuration: config)
                   wv.translatesAutoresizingMaskIntoConstraints = false
@@ -167,6 +182,115 @@ workflows:
                   let initialQuery = pendingQuery
                   pendingQuery = nil
                   loadIndex(withQuery: initialQuery)
+              }
+
+              func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                  guard message.name == "nativeVoice",
+                        let body = message.body as? [String: Any],
+                        let action = body["action"] as? String else { return }
+                  if action == "toggle" { isListening ? stopListening() : startListening() }
+                  else if action == "start" { startListening() }
+                  else if action == "stop" { stopListening() }
+              }
+
+              private func startListening() {
+                  guard !isListening else { return }
+                  sendState(false, "Đang xin quyền micro và nhận diện giọng nói...")
+                  SFSpeechRecognizer.requestAuthorization { [weak self] speechStatus in
+                      AVAudioSession.sharedInstance().requestRecordPermission { recordGranted in
+                          DispatchQueue.main.async {
+                              guard let self = self else { return }
+                              guard speechStatus == .authorized && recordGranted else {
+                                  self.sendState(false, "Chưa được cấp quyền micro hoặc nhận diện giọng nói.")
+                                  return
+                              }
+                              self.beginRecognition()
+                          }
+                      }
+                  }
+              }
+
+              private func beginRecognition() {
+                  guard let speechRecognizer = speechRecognizer, speechRecognizer.isAvailable else {
+                      sendState(false, "Nhận diện giọng nói hiện không khả dụng.")
+                      return
+                  }
+                  stopRecognition(sendStoppedState: false)
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+                      try session.setActive(true, options: .notifyOthersOnDeactivation)
+                      let request = SFSpeechAudioBufferRecognitionRequest()
+                      request.shouldReportPartialResults = true
+                      recognitionRequest = request
+                      let inputNode = audioEngine.inputNode
+                      inputNode.removeTap(onBus: 0)
+                      inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputNode.outputFormat(forBus: 0)) { [weak self] buffer, _ in
+                          self?.recognitionRequest?.append(buffer)
+                      }
+                      recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
+                          DispatchQueue.main.async {
+                              guard let self = self else { return }
+                              if let result = result {
+                                  self.sendResult(result.bestTranscription.formattedString, result.isFinal)
+                              }
+                              if error != nil || result?.isFinal == true {
+                                  self.stopRecognition(sendStoppedState: true)
+                              }
+                          }
+                      }
+                      audioEngine.prepare()
+                      try audioEngine.start()
+                      isListening = true
+                      sendState(true, "Đang nghe... Hãy đọc các khoản chi tiêu")
+                  } catch {
+                      stopRecognition(sendStoppedState: false)
+                      sendState(false, "Không thể mở micro: \(error.localizedDescription)")
+                  }
+              }
+
+              private func stopListening() {
+                  stopRecognition(sendStoppedState: true)
+              }
+
+              private func stopRecognition(sendStoppedState: Bool) {
+                  if audioEngine.isRunning { audioEngine.stop() }
+                  audioEngine.inputNode.removeTap(onBus: 0)
+                  recognitionRequest?.endAudio()
+                  recognitionRequest = nil
+                  recognitionTask?.finish()
+                  recognitionTask = nil
+                  try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                  let wasListening = isListening
+                  isListening = false
+                  if sendStoppedState && wasListening { sendState(false, "Đã dừng nghe.") }
+              }
+
+              private func sendResult(_ text: String, _ isFinal: Bool) {
+                  guard let encodedText = jsonString(text) else { return }
+                  evaluate("window.__onNativeVoiceResult && window.__onNativeVoiceResult(\(encodedText), \(isFinal ? "true" : "false"));")
+              }
+
+              private func sendState(_ listening: Bool, _ message: String) {
+                  guard let encodedMessage = jsonString(message) else { return }
+                  evaluate("window.__onNativeVoiceState && window.__onNativeVoiceState(\(listening ? "true" : "false"), \(encodedMessage));")
+              }
+
+              private func jsonString(_ value: String) -> String? {
+                  guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+                        let array = String(data: data, encoding: .utf8) else { return nil }
+                  return String(array.dropFirst().dropLast())
+              }
+
+              private func evaluate(_ javascript: String) {
+                  DispatchQueue.main.async { [weak self] in
+                      self?.webView?.evaluateJavaScript(javascript, completionHandler: nil)
+                  }
+              }
+
+              deinit {
+                  webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nativeVoice")
+                  stopRecognition(sendStoppedState: false)
               }
 
               func handleShortcutURL(_ url: URL) {
